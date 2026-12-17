@@ -67,6 +67,41 @@ impl DirNode {
         children.remove(name);
         Ok(())
     }
+
+    /// Resolves `path` to its parent [`DirNode`] and final entry name.
+    fn resolve_parent<'a>(&self, path: &'a str) -> VfsResult<(Arc<DirNode>, &'a str)> {
+        let (name, rest) = split_path(path);
+        if let Some(rest) = rest {
+            match name {
+                "" | "." => self.resolve_parent(rest),
+                ".." => {
+                    let parent = self.parent().ok_or(VfsError::NotFound)?;
+                    parent
+                        .as_any()
+                        .downcast_ref::<DirNode>()
+                        .ok_or(VfsError::NotADirectory)?
+                        .resolve_parent(rest)
+                }
+                _ => {
+                    let subdir = self
+                        .children
+                        .read()
+                        .get(name)
+                        .ok_or(VfsError::NotFound)?
+                        .clone();
+                    subdir
+                        .as_any()
+                        .downcast_ref::<DirNode>()
+                        .ok_or(VfsError::NotADirectory)?
+                        .resolve_parent(rest)
+                }
+            }
+        } else if name.is_empty() || name == "." || name == ".." {
+            Err(VfsError::InvalidInput)
+        } else {
+            Ok((self.this.upgrade().ok_or(VfsError::NotFound)?, name))
+        }
+    }
 }
 
 impl VfsNodeOps for DirNode {
@@ -163,6 +198,35 @@ impl VfsNodeOps for DirNode {
         } else {
             self.remove_node(name)
         }
+    }
+
+    fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
+        log::debug!("rename at ramfs: {} -> {}", src_path, dst_path);
+        let (src_dir, src_name) = self.resolve_parent(src_path)?;
+        let (dst_dir, dst_name) = self.resolve_parent(dst_path)?;
+        if !Arc::ptr_eq(&src_dir, &dst_dir) {
+            return Err(VfsError::Unsupported);
+        }
+        if src_name == dst_name {
+            return if src_dir.exist(src_name) {
+                Ok(())
+            } else {
+                Err(VfsError::NotFound)
+            };
+        }
+
+        let mut children = src_dir.children.write();
+        let node = children.get(src_name).cloned().ok_or(VfsError::NotFound)?;
+        if let Some(existing) = children.get(dst_name) {
+            if let Some(dir) = existing.as_any().downcast_ref::<DirNode>() {
+                if !dir.children.read().is_empty() {
+                    return Err(VfsError::DirectoryNotEmpty);
+                }
+            }
+        }
+        children.remove(src_name);
+        children.insert(dst_name.into(), node);
+        Ok(())
     }
 
     axfs_vfs::impl_vfs_dir_default! {}

@@ -3,11 +3,13 @@
 use core::ffi::{c_void, c_char, c_int};
 use axhal::arch::TrapFrame;
 use axhal::trap::{register_trap_handler, SYSCALL};
+use axhal::mem::VirtAddr;
 use axerrno::LinuxError;
 use axtask::current;
 use axtask::TaskExtRef;
 use axhal::paging::MappingFlags;
 use arceos_posix_api as api;
+use memory_addr::{MemoryAddr, VirtAddrRange};
 
 const SYS_IOCTL: usize = 29;
 const SYS_OPENAT: usize = 56;
@@ -131,16 +133,76 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
 fn sys_mmap(
     addr: *mut usize,
     length: usize,
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: isize,
+    offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    syscall_body!(sys_mmap, {
+        if length == 0 || offset < 0 {
+            return Err(LinuxError::EINVAL);
+        }
+        let prot = MmapProt::from_bits_truncate(prot);
+        let flags = MmapFlags::from_bits_truncate(flags);
+        let map_flags: MappingFlags = prot.into();
+        let aligned_len = memory_addr::align_up_4k(length);
+
+        let curr = current();
+        let mut aspace = curr.task_ext().aspace.lock();
+        let min_va = VirtAddr::from(0x1000usize);
+        let vaddr = if flags.contains(MmapFlags::MAP_FIXED) {
+            let va = VirtAddr::from(addr as usize);
+            if !va.is_aligned_4k() {
+                return Err(LinuxError::EINVAL);
+            }
+            va
+        } else {
+            let hint = if (addr as usize) < 0x1000 {
+                min_va
+            } else {
+                VirtAddr::from(addr as usize).align_down_4k()
+            };
+            let limit = VirtAddrRange::new(min_va, aspace.end());
+            aspace
+                .find_free_area(hint, aligned_len, limit)
+                .ok_or(LinuxError::ENOMEM)?
+        };
+
+        aspace
+            .map_alloc(vaddr, aligned_len, map_flags, true)
+            .map_err(|_| LinuxError::ENOMEM)?;
+
+        if !flags.contains(MmapFlags::MAP_ANONYMOUS) && fd >= 0 {
+            let file = api::get_file_like(fd)?;
+            let orig_off = api::sys_lseek(fd, 0, 1);
+            if offset > 0 {
+                let r = api::sys_lseek(fd, offset as _, 0);
+                if r < 0 {
+                    return Err(LinuxError::EINVAL);
+                }
+            }
+            let mut buf = alloc::vec![0u8; length];
+            let mut read_len = 0;
+            while read_len < length {
+                let n = file.read(&mut buf[read_len..])?;
+                if n == 0 {
+                    break;
+                }
+                read_len += n;
+            }
+            if orig_off >= 0 {
+                api::sys_lseek(fd, orig_off, 0);
+            }
+            aspace
+                .write(vaddr, &buf[..read_len])
+                .map_err(|_| LinuxError::EFAULT)?;
+        }
+
+        Ok(vaddr.as_usize() as isize)
+    })
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {

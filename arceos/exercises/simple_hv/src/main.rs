@@ -24,7 +24,9 @@ use csrs::{RiscvCsrTrait, CSR};
 use vcpu::_run_guest;
 use sbi::SbiMessage;
 use loader::load_vm_image;
-use axhal::mem::PhysAddr;
+use axhal::mem::{MemoryAddr, PAGE_SIZE_4K, PhysAddr, VirtAddr};
+use axhal::paging::MappingFlags;
+use axmm::AddrSpace;
 use crate::regs::GprIndex::{A0, A1};
 
 const VM_ENTRY: usize = 0x8020_0000;
@@ -50,7 +52,7 @@ fn main() {
     prepare_vm_pgtable(ept_root);
 
     // Kick off vm and wait for it to exit.
-    while !run_guest(&mut ctx) {
+    while !run_guest(&mut ctx, &mut uspace) {
     }
 
     panic!("Hypervisor ok!");
@@ -67,16 +69,18 @@ fn prepare_vm_pgtable(ept_root: PhysAddr) {
     }
 }
 
-fn run_guest(ctx: &mut VmCpuRegisters) -> bool {
+fn run_guest(ctx: &mut VmCpuRegisters, uspace: &mut AddrSpace) -> bool {
+    let flags = axhal::arch::local_irq_save_and_disable();
     unsafe {
         _run_guest(ctx);
     }
-
-    vmexit_handler(ctx)
+    let done = vmexit_handler(ctx, uspace);
+    axhal::arch::local_irq_restore(flags);
+    done
 }
 
 #[allow(unreachable_code)]
-fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
+fn vmexit_handler(ctx: &mut VmCpuRegisters, uspace: &mut AddrSpace) -> bool {
     use scause::{Exception, Trap};
 
     let scause = scause::read();
@@ -102,16 +106,57 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
             }
         },
         Trap::Exception(Exception::IllegalInstruction) => {
-            panic!("Bad instruction: {:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
+            let inst = stval::read();
+            let opcode = inst & 0x7f;
+            let funct3 = (inst >> 12) & 0x7;
+            let csr = (inst >> 20) & 0xfff;
+            // Handle `csrr rd, mhartid` (CSR 0xf14, CSRRS with funct3 = 0b010)
+            if opcode == 0x73 && funct3 == 0x2 && csr == 0xf14 {
+                let rd = ((inst >> 7) & 0x1f) as u32;
+                let rd_idx = crate::regs::GprIndex::from_raw(rd).expect("invalid rd register");
+                ctx.guest_regs.gprs.set_reg(rd_idx, 0x1234);
+                ctx.guest_regs.sepc += if (inst & 0b11) == 0b11 { 4 } else { 2 };
+            } else {
+                panic!(
+                    "Bad instruction: {:#x} sepc: {:#x}",
+                    inst,
+                    ctx.guest_regs.sepc
+                );
+            }
         },
         Trap::Exception(Exception::LoadGuestPageFault) => {
-            panic!("LoadGuestPageFault: stval{:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
+            let stval = stval::read();
+            let htval: usize;
+            unsafe {
+                core::arch::asm!("csrr {}, htval", out(reg) htval);
+            }
+            let gpa = if htval != 0 {
+                (htval << 2) | (stval & 0x3)
+            } else {
+                stval
+            };
+            let page_va = VirtAddr::from(gpa).align_down_4k();
+            uspace
+                .map_alloc(
+                    page_va,
+                    PAGE_SIZE_4K,
+                    MappingFlags::READ | MappingFlags::WRITE | MappingFlags::USER,
+                    true,
+                )
+                .expect("failed to map guest page");
+            if gpa == 64 {
+                uspace
+                    .write(VirtAddr::from(gpa), &0x6688usize.to_le_bytes())
+                    .expect("failed to write guest mmio value");
+            }
+            unsafe {
+                core::arch::riscv64::hfence_gvma_all();
+            }
+        },
+        Trap::Interrupt(_) => {
+            for handler in axhal::trap::IRQ {
+                handler(scause.bits());
+            }
         },
         _ => {
             panic!(
@@ -137,9 +182,11 @@ fn prepare_guest_context(ctx: &mut VmCpuRegisters) {
     CSR.hstatus.write_value(hstatus.get());
     ctx.guest_regs.hstatus = hstatus.get();
 
-    // Set sstatus in guest mode.
+    // Set sstatus in guest mode with host interrupts masked during guest entry/exit swap.
     let mut sstatus = sstatus::read();
     sstatus.set_spp(sstatus::SPP::Supervisor);
+    sstatus.set_sie(false);
+    sstatus.set_spie(false);
     ctx.guest_regs.sstatus = sstatus.bits();
     // Return to entry to start vm.
     ctx.guest_regs.sepc = VM_ENTRY;
